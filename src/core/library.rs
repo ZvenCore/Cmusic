@@ -115,14 +115,14 @@ pub fn spawn_library_scan(
             let mut scanned = 0usize;
             let mut errors = 0usize;
 
-            let mut stack: Vec<PathBuf> = roots.into_iter().rev().collect();
+            let mut stack: Vec<PathBuf> = roots.iter().rev().cloned().collect();
             while let Some(dir) = stack.pop() {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 if dir.is_file() {
                     if is_supported_audio(&dir) {
-                        if let Some(meta) = inspect_file(&dir, &cache) {
+                        if let Some(meta) = inspect_file_with_roots(&dir, &cache, &roots) {
                             all_tracks.push(meta.clone());
                             batch.push(meta);
                             scanned += 1;
@@ -165,7 +165,7 @@ pub fn spawn_library_scan(
                     if ft.is_dir() {
                         subdirs.push(path);
                     } else if ft.is_file() && is_supported_audio(&path) {
-                        if let Some(meta) = inspect_file(&path, &cache) {
+                        if let Some(meta) = inspect_file_with_roots(&path, &cache, &roots) {
                             all_tracks.push(meta.clone());
                             batch.push(meta);
                             scanned += 1;
@@ -198,7 +198,11 @@ pub fn spawn_library_scan(
         .ok();
 }
 
-pub fn inspect_file(path: &Path, cache: &HashMap<PathBuf, TrackMeta>) -> Option<TrackMeta> {
+pub fn inspect_file_with_roots(
+    path: &Path,
+    cache: &HashMap<PathBuf, TrackMeta>,
+    roots: &[PathBuf],
+) -> Option<TrackMeta> {
     let md = fs::metadata(path).ok()?;
     let file_size = md.len();
     let mtime_secs = md
@@ -212,7 +216,30 @@ pub fn inspect_file(path: &Path, cache: &HashMap<PathBuf, TrackMeta>) -> Option<
         && existing.file_size == file_size
         && existing.mtime_secs == mtime_secs
     {
-        return Some(existing.clone());
+        let mut cached = existing.clone();
+        // Refresh folder-derived metadata even for caches created by older versions.
+        if cached.artist.is_empty()
+            || cached.artist == "Неизвестный артист"
+            || cached.album.is_empty()
+        {
+            let (folder_artist, folder_album) = folder_metadata(path, roots);
+            if (cached.artist.is_empty() || cached.artist == "Неизвестный артист")
+                && let Some(artist) = folder_artist
+            {
+                cached.artist = artist;
+            }
+            if cached.album.is_empty() {
+                cached.album = folder_album.unwrap_or_default();
+            }
+            cached.search_haystack = format!(
+                "{} {} {} {}",
+                cached.title.to_lowercase(),
+                cached.artist.to_lowercase(),
+                cached.album.to_lowercase(),
+                cached.file_name.to_lowercase()
+            );
+        }
+        return Some(cached);
     }
 
     let file_name = path
@@ -275,8 +302,16 @@ pub fn inspect_file(path: &Path, cache: &HashMap<PathBuf, TrackMeta>) -> Option<
             title = sanitize_text(&file_name);
         }
     }
-    if artist.is_empty() {
-        artist = "Неизвестный артист".to_string();
+    // Folder fallback for "Artist/Album/track" and "Artist/Album/Disc N/track".
+    // Tags and the filename-based artist always take precedence over folder names.
+    if artist.is_empty() || album.is_empty() {
+        let (folder_artist, folder_album) = folder_metadata(path, roots);
+        if artist.is_empty() {
+            artist = folder_artist.unwrap_or_else(|| "Неизвестный артист".to_string());
+        }
+        if album.is_empty() {
+            album = folder_album.unwrap_or_default();
+        }
     }
 
     let codec = match ext.as_str() {
@@ -328,6 +363,53 @@ pub fn inspect_file(path: &Path, cache: &HashMap<PathBuf, TrackMeta>) -> Option<
     })
 }
 
+/// Derives metadata from the library-relative path without reading any files.
+fn folder_metadata(path: &Path, roots: &[PathBuf]) -> (Option<String>, Option<String>) {
+    let root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count());
+    let Some(root) = root else {
+        return (None, None);
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return (None, None);
+    };
+    let Some(parent) = relative.parent() else {
+        return (None, None);
+    };
+
+    let folders: Vec<String> = parent
+        .components()
+        .filter_map(|part| {
+            let name = sanitize_text(&part.as_os_str().to_string_lossy());
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    if folders.is_empty() {
+        return (None, None);
+    }
+
+    let artist = (folders.len() >= 2).then(|| folders[0].clone());
+    let album_idx = if folders.len() >= 2 && is_disc_folder_name(folders.last().unwrap()) {
+        folders.len() - 2
+    } else {
+        folders.len() - 1
+    };
+    let album = folders.get(album_idx).cloned();
+    (artist, album)
+}
+
+fn is_disc_folder_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    ["cd", "disc", "disk", "диск"].iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            let rest = rest.trim_start_matches([' ', '-', '_', '.', ':']);
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+        })
+    })
+}
+
 pub fn sanitize_text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == ' ')
@@ -359,10 +441,11 @@ pub fn sort_tracks(tracks: &mut [TrackMeta], field: SortField, dir: SortDir) {
                 .then_with(|| a.disc_number.unwrap_or(u32::MAX).cmp(&b.disc_number.unwrap_or(u32::MAX)))
                 .then_with(|| a.track_number.unwrap_or(u32::MAX).cmp(&b.track_number.unwrap_or(u32::MAX)))
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            // "Date added" means first appearance in the library; file mtime is a fallback.
             SortField::DateAdded => a
-                .mtime_secs
-                .cmp(&b.mtime_secs)
-                .then_with(|| a.first_seen_secs.cmp(&b.first_seen_secs)),
+                .first_seen_secs
+                .cmp(&b.first_seen_secs)
+                .then_with(|| a.mtime_secs.cmp(&b.mtime_secs)),
             SortField::Duration => a
                 .duration_ms
                 .unwrap_or(u64::MAX)
@@ -376,4 +459,73 @@ pub fn sort_tracks(tracks: &mut [TrackMeta], field: SortField, dir: SortDir) {
         };
         directed.then_with(|| a.id.cmp(&b.id))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_metadata_understands_artist_album_and_disc_layouts() {
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\Music")
+        } else {
+            PathBuf::from("/music")
+        };
+        let roots = vec![root.clone()];
+
+        let (artist, album) = folder_metadata(
+            &root.join("ArtistA").join("AlbumB").join("song.flac"),
+            &roots,
+        );
+        assert_eq!(artist.as_deref(), Some("ArtistA"));
+        assert_eq!(album.as_deref(), Some("AlbumB"));
+
+        let (artist, album) = folder_metadata(
+            &root
+                .join("ArtistA")
+                .join("AlbumB")
+                .join("Disc 1")
+                .join("song.flac"),
+            &roots,
+        );
+        assert_eq!(artist.as_deref(), Some("ArtistA"));
+        assert_eq!(album.as_deref(), Some("AlbumB"));
+
+        let (artist, album) = folder_metadata(&root.join("PlaylistX").join("song.flac"), &roots);
+        assert_eq!(artist, None);
+        assert_eq!(album.as_deref(), Some("PlaylistX"));
+    }
+
+    #[test]
+    fn date_sort_puts_newest_first() {
+        fn track(id: u64, first_seen_secs: u64) -> TrackMeta {
+            TrackMeta {
+                id,
+                source: TrackSource::Local(PathBuf::from(format!("{id}.flac"))),
+                file_name: format!("{id}"),
+                title: format!("Track {id}"),
+                artist: String::new(),
+                album: String::new(),
+                track_number: None,
+                disc_number: None,
+                duration_ms: None,
+                container: "flac".into(),
+                codec: "FLAC".into(),
+                sample_rate: None,
+                channels: None,
+                bit_depth: None,
+                bitrate_kbps: None,
+                file_size: 0,
+                mtime_secs: 0,
+                first_seen_secs,
+                search_haystack: String::new(),
+            }
+        }
+
+        let mut tracks = vec![track(1, 100), track(2, 300), track(3, 200)];
+        sort_tracks(&mut tracks, SortField::DateAdded, SortDir::Desc);
+        let ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+    }
 }

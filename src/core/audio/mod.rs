@@ -227,6 +227,22 @@ fn open_output_with_fallback(
     Ok((ActiveOutput::Shared(sh), None))
 }
 
+/// Drops superseded Open commands while preserving every other command's order.
+/// A user clicking several tracks should hear only the latest selection.
+fn keep_only_latest_open(cmds: Vec<AudioCommand>) -> Vec<AudioCommand> {
+    let Some(last_open) = cmds
+        .iter()
+        .rposition(|cmd| matches!(cmd, AudioCommand::Open { .. }))
+    else {
+        return cmds;
+    };
+    cmds.into_iter()
+        .enumerate()
+        .filter(|(idx, cmd)| *idx == last_open || !matches!(cmd, AudioCommand::Open { .. }))
+        .map(|(_, cmd)| cmd)
+        .collect()
+}
+
 fn run_control_loop(
     cmd_rx: Receiver<AudioCommand>,
     evt_tx: Sender<AudioEvent>,
@@ -288,7 +304,7 @@ fn run_control_loop(
             }
         }
 
-        for cmd in cmds {
+        for cmd in keep_only_latest_open(cmds) {
             match cmd {
                 AudioCommand::Shutdown => {
                     shared.paused.store(true, Ordering::Release);
@@ -633,5 +649,48 @@ fn run_control_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(id: TrackId) -> AudioCommand {
+        AudioCommand::Open {
+            playable: Playable {
+                track_id: id,
+                source: crate::core::types::TrackSource::Local(std::path::PathBuf::from(
+                    format!("{id}.flac"),
+                )),
+                title: format!("Track {id}"),
+                artist: "Artist".into(),
+                duration_ms: None,
+            },
+            autoplay: true,
+            request_id: id,
+        }
+    }
+
+    #[test]
+    fn only_latest_open_command_is_kept() {
+        let cmds = vec![
+            open(1),
+            AudioCommand::SetPaused(true),
+            open(2),
+            open(3),
+            AudioCommand::SetVolume(0.5),
+        ];
+        let filtered = keep_only_latest_open(cmds);
+        assert_eq!(filtered.len(), 3);
+        assert!(matches!(filtered[0], AudioCommand::SetPaused(true)));
+        assert!(matches!(
+            filtered[1],
+            AudioCommand::Open {
+                request_id: 3,
+                ..
+            }
+        ));
+        assert!(matches!(filtered[2], AudioCommand::SetVolume(_)));
     }
 }

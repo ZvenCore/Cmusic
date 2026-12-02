@@ -1,77 +1,107 @@
-# music-cli
+# Cmusic
 
-Быстрый портативный Hi-Res аудиоплеер для терминала (Windows и Linux) на Rust (`ratatui` + `symphonia` + `cpal` / `wasapi` + `rustfft`).
+Терминальный Hi-Res аудиоплеер для Windows и Linux. Форк проекта
+[music-cli](https://github.com/noobsera13-hash/music-cli) с плоской библиотекой,
+статистикой прослушиваний и исправлениями YouTube-воспроизведения.
 
-## Установка одной командой
+## Возможности
 
-### Linux (x86_64)
+- Локальное воспроизведение FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A.
+- WASAPI Shared / Exclusive на Windows, ALSA / PipeWire / PulseAudio на Linux.
+- **Плоская библиотека:** все треки из вложенных папок видны сразу одним списком.
+  Структура `Артист/Альбом/Диск/трек` используется для подстановки исполнителя и
+  альбома, если их нет в тегах.
+- Сортировка по артисту, названию, альбому, дате добавления, длительности и качеству.
+  По дате — сначала самые новые.
+- Вкладка **«4 топ»** — самые прослушиваемые треки. Счётчик сохраняется между запусками.
+- **Случайное воспроизведение** текущего списка по `X`; режим shuffle по `Z`.
+- ASCII-обложки, FFT-визуализатор, режим Zen с текстом песен.
+- Интернет-радио и YouTube Music через `yt-dlp`.
+- Горячие клавиши работают в русской раскладке по физическим клавишам.
+- `Ctrl+V` / `Ctrl+Shift+V` — вставка из системного буфера обмена.
+- Защита от устаревших YouTube-запросов: играет только последний выбранный трек.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
-```
+## Сборка
 
-### Arch Linux (x86_64, pacman) (починил многое https://github.com/Namilsk)
+### Windows
 
-Скачай пакет `music-cli-0.2.1-1-x86_64.pkg.tar.zst` и установи его через `pacman`. [Пакет из релиза v0.2.1](https://github.com/noobsera13-hash/music-cli/releases/download/v0.2.1/music-cli-0.2.1-1-x86_64.pkg.tar.zst)
-
-```sh
-sudo pacman -U ./music-cli-0.2.1-1-x86_64.pkg.tar.zst
-```
-
-### Windows (PowerShell)
+Требования: Windows 10+, Rust stable, Git.
 
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex
+git clone https://github.com/ZvenCore/Cmusic.git
+cd Cmusic
+cargo build --release --locked
+
+New-Item -ItemType Directory -Force .\bin | Out-Null
+Copy-Item .\target\release\term-player.exe .\bin\music.exe
 ```
 
-### Windows (CMD / Командная строка)
+Добавь `C:\путь\к\Cmusic\bin` в `PATH` и открой новый терминал.
 
-```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex"
-```
+### Linux
 
-После установки открывай любой терминал и пиши:
+Нужны Rust, `pkg-config` и заголовки ALSA.
 
 ```sh
-music
-```
+# Debian / Ubuntu
+sudo apt install libasound2-dev pkg-config
 
-- Если открыть терминал прямо внутри папки с музыкой и написать `music`, плеер сразу откроет треки из этой папки.
-- Можно передать папку явно: `music ~/Music` (Linux) или `music "D:\Music"` (Windows).
-- Подпапки внутри библиотеки автоматически работают как плейлисты.
+# Fedora
+sudo dnf install alsa-lib-devel pkgconf-pkg-config
 
-### Сборка из исходников на Linux
-
-Нужны `rust` (`cargo`), `pkg-config` и заголовочные файлы ALSA:
-- Debian / Ubuntu: `sudo apt install libasound2-dev pkg-config`
-- Fedora: `sudo dnf install alsa-lib-devel pkgconf-pkg-config`
-- Arch: `sudo pacman -S alsa-lib pkgconf`
-
-```sh
 cargo build --release --locked
 cp target/release/term-player ~/.local/bin/music
 ```
 
-## Возможности
+## Запуск
 
-- **Hi-Res локальный звук из коробки (один бинарник):** FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A, sinc-ресемплинг (`rubato`), на Linux вывод через ALSA / PipeWire / PulseAudio (F32/F64/I32/I16/U16), на Windows — WASAPI Shared + событийный **WASAPI Exclusive** с выбором ЦАП (`O`).
-- **Обложки и визуализация:** 6-регионный shape-aware `ascii` (чистые цветные символы без закраски фона) и `hd` (`▀`), режимы `диск` / `3d ось` / `статика` (`V`), анимация сборки частицами, FFT-визуализатор (`eq` / `орбита` / `выкл`, клавиша `E`).
-- **Режим Zen (`Tab` / `F`):** 3 раскладки по `L` (`обложка+текст`, `башни`, `обложка|текст`) с синхронизированными караоке-субтитрами и подсветкой активного слова (`.lrc`, встроенные теги, автопоиск `lrclib.net` + кэш).
-- **Стриминг:**
-  - **YouTube Music (`2`):** быстрый поиск строго по песням, стрим с перемоткой (HTTP Range + LRU), скачивание трека (`D`), автоустановка `yt-dlp` одной кнопкой (`I`), поддержка `cookies.txt` (`~/.config/term-player/cookies.txt` на Linux / `%LOCALAPPDATA%\term-player\cookies.txt` на Windows).
-  - **Интернет-радио (`3`):** 21 кураторская станция (включая Radio Paradise FLAC, SomaFM, Nightride FM, Radio Record) + поиск по `radio-browser.info`, ICY-метаданные, избранное (`B`).
+```powershell
+music
+music "D:\Music"
+```
 
-## Основные клавиши
+Если запустить `music` внутри папки с музыкой, плеер откроет её сразу.
+
+## Горячие клавиши
 
 | Клавиша | Действие |
 |---|---|
-| `Space` | Пауза / Пуск |
-| `←` / `→` | Перемотка −10с / +10с |
-| `N` / `P` | Следующий / Предыдущий трек |
-| `Tab` / `F` | Режим Zen (обложка + субтитры / башни) |
-| `L` | Сменить раскладку Zen |
-| `V` / `G` / `E` | Режим обложки / `ascii`↔`hd` / визуализатор |
-| `1` / `2` / `3` | Локальные / YouTube Music / Радио |
-| `/` | Поиск · `S` / `Shift+S` — сортировка · `Z` / `R` — `⇄` / `↻` |
-| `O` | Настройки (смена папки `C`, выбор ЦАП, WASAPI Shared/Exclusive `M`) |
-| `?` / `Q` | Справка / Выход |
+| `Space` | Пауза / продолжить |
+| `←` / `→` | Перемотка −10 с / +10 с |
+| `N` / `P` | Следующий / предыдущий трек |
+| `Enter` | Воспроизвести выбранное |
+| `↑` / `↓`, `J` / `K` | Навигация по списку |
+| `/` | Поиск |
+| `Ctrl+V` | Вставить из буфера обмена |
+| `S` / `Shift+S` | Сменить сортировку / направление |
+| `X` | Случайное воспроизведение списка |
+| `Z` / `R` | Shuffle / повтор |
+| `Tab` / `F` | Режим Zen |
+| `L` | Раскладка Zen |
+| `V` / `G` / `E` | Обложка / ascii-hd / визуализатор |
+| `1` / `2` / `3` / `4` | Локальные / YouTube / Радио / Топ |
+| `D` / `B` / `I` | Скачать YouTube / ★ радио / установить `yt-dlp` |
+| `O` | Настройки |
+| `?` | Справка |
+| `Q` | Выход |
+
+Горячие клавиши работают и в русской раскладке. Русский текст в поиске и путях
+вводится как обычно.
+
+## Данные и YouTube
+
+- Windows: настройки в `%LOCALAPPDATA%\term-player`.
+- Linux: настройки в `~/.config/term-player`.
+- `yt-dlp` не входит в репозиторий. Плеер может скачать официальный бинарник с
+  GitHub только после явного нажатия `I`.
+- Для YouTube-авторизации можно положить `cookies.txt` рядом с бинарником или в
+  папку настроек. Cookies не отправляются никуда, кроме YouTube.
+- Скачивание и стриминг YouTube зависят от актуальности `yt-dlp` и правил YouTube.
+
+## Лицензия и благодарности
+
+Проект распространяется по лицензии MIT. Оригинальный проект:
+[noobsera13-hash/music-cli](https://github.com/noobsera13-hash/music-cli).
+
+Оригинальный copyright и текст `LICENSE` сохраняются. Изменения этого форка
+принадлежат их авторам.

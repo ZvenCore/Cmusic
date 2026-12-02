@@ -327,6 +327,7 @@ pub enum SourceTab {
     Local,
     YouTube,
     Radio,
+    MostPlayed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

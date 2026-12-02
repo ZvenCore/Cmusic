@@ -28,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 
     match app.active_tab {
-        SourceTab::Local => draw_local_list(frame, app, chunks[3]),
+        SourceTab::Local | SourceTab::MostPlayed => draw_local_list(frame, app, chunks[3]),
         SourceTab::YouTube => draw_youtube_list(frame, app, chunks[3]),
         SourceTab::Radio => draw_radio_list(frame, app, chunks[3]),
     }
@@ -57,6 +57,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
                 format!("{}", app.radio_stations.len())
             }
         }
+        SourceTab::MostPlayed => format!("{}", app.visible_ids.len()),
     };
     let count_w = count_str.width() as u16 + 1;
 
@@ -68,6 +69,8 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(10), // 2 youtube
             Constraint::Length(2),
             Constraint::Length(8),  // 3 радио
+            Constraint::Length(2),
+            Constraint::Length(8),  // 4 топ
             Constraint::Min(0),
             Constraint::Length(count_w),
         ])
@@ -76,6 +79,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hitboxes.tab_local = tabs[0];
     app.hitboxes.tab_youtube = tabs[2];
     app.hitboxes.tab_radio = tabs[4];
+    app.hitboxes.tab_top = tabs[6];
 
     let style_for = |tab: SourceTab| {
         if app.active_tab == tab {
@@ -90,9 +94,10 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new("1 локальные").style(style_for(SourceTab::Local)), tabs[0]);
     frame.render_widget(Paragraph::new("2 youtube").style(style_for(SourceTab::YouTube)), tabs[2]);
     frame.render_widget(Paragraph::new("3 радио").style(style_for(SourceTab::Radio)), tabs[4]);
+    frame.render_widget(Paragraph::new("4 топ").style(style_for(SourceTab::MostPlayed)), tabs[6]);
     frame.render_widget(
         Paragraph::new(count_str).style(Style::default().fg(Color::Rgb(95, 102, 118))),
-        tabs[6],
+        tabs[8],
     );
 }
 
@@ -111,6 +116,7 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
         SourceTab::Radio => "enter: играть · b: ★".to_string(),
+        SourceTab::MostPlayed => "сорт: прослушивания ↓ · x: рандом".to_string(),
     };
     let right_w = right_hint.width() as u16 + 1;
 
@@ -126,6 +132,7 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::Local => "/ поиск треков...",
         SourceTab::YouTube => "/ поиск youtube или ссылка + enter...",
         SourceTab::Radio => "/ поиск радио (жанр / url) + enter...",
+        SourceTab::MostPlayed => "/ поиск прослушиваемых треков...",
     };
 
     let search_line = if app.search_focused {
@@ -157,7 +164,9 @@ fn draw_local_list(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hitboxes.track_list = area;
 
     if app.local_rows.is_empty() {
-        let msg = if app.scanning {
+        let msg = if app.active_tab == SourceTab::MostPlayed && app.search_query.is_empty() {
+            "пока нет прослушанных треков · запусти что-нибудь в локальных"
+        } else if app.scanning {
             "сканируем папку с музыкой..."
         } else if !app.search_query.is_empty() {
             "ничего не найдено"

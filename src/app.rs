@@ -8,20 +8,18 @@ use crate::core::audio::shared::list_output_devices;
 use crate::core::fft::AudioAnalyzer;
 use crate::core::library::{LibraryEvent, sort_tracks, spawn_library_scan};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
-use crate::core::stream::youtube::{
-    StreamRequest, StreamResult, find_yt_dlp, spawn_stream_worker,
-};
+use crate::core::stream::youtube::{StreamRequest, StreamResult, find_yt_dlp, spawn_stream_worker};
 use crate::core::types::{
     AudioCommand, AudioEvent, OutputMode, Playable, PlaybackSnapshot, RadioStation, RepeatMode,
     RequestId, SortDir, SortField, SourceTab, TrackId, TrackMeta, TrackSource, TransportState,
     ViewMode, YtTrackItem,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
-use rand::seq::SliceRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -29,6 +27,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub enum LocalRow {
     BackToRoot,
+    #[allow(dead_code)]
     Playlist {
         name: String,
         path: PathBuf,
@@ -55,6 +54,7 @@ pub struct UiHitboxes {
     pub tab_local: Rect,
     pub tab_youtube: Rect,
     pub tab_radio: Rect,
+    pub tab_top: Rect,
     pub search_box: Rect,
     pub sort_btn: Rect,
     pub track_list: Rect,
@@ -113,6 +113,7 @@ pub struct App {
     pub stream_res_rx: Receiver<StreamResult>,
     pub yt_dlp_available: bool,
     pub yt_items: Vec<YtTrackItem>,
+    pub yt_pending_url: Option<String>,
     pub yt_selected: usize,
     pub yt_scroll: usize,
     pub yt_busy: bool,
@@ -208,6 +209,7 @@ impl App {
             stream_res_rx,
             yt_dlp_available,
             yt_items: Vec::new(),
+            yt_pending_url: None,
             yt_selected: 0,
             yt_scroll: 0,
             yt_busy: false,
@@ -231,6 +233,12 @@ impl App {
         id
     }
 
+    /// Invalidates any YouTube result that is still being resolved in the background.
+    fn cancel_youtube_pending(&mut self) {
+        self.yt_pending_url = None;
+        self.yt_busy = false;
+    }
+
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
@@ -252,7 +260,8 @@ impl App {
         self.snapshot = self.audio.snapshot();
         let is_playing = self.snapshot.state == TransportState::Playing;
         self.analyzer.update(dt_secs, is_playing);
-        self.cover.update(dt_secs, is_playing, self.config.cover_mode);
+        self.cover
+            .update(dt_secs, is_playing, self.config.cover_mode);
 
         // Request artwork whenever active track changes
         if let Some(tid) = self.snapshot.track_id
@@ -312,7 +321,7 @@ impl App {
         while let Ok(res) = self.stream_res_rx.try_recv() {
             match res {
                 StreamResult::YtSearchDone(items) => {
-                    self.yt_busy = false;
+                    self.yt_busy = self.yt_pending_url.is_some();
                     self.yt_items = items;
                     self.yt_selected = 0;
                     self.yt_scroll = 0;
@@ -322,6 +331,11 @@ impl App {
                     source,
                     duration_ms,
                 } => {
+                    // A late result from an older selection must not replace the current track.
+                    if self.yt_pending_url.as_deref() != Some(item.webpage_url.as_str()) {
+                        continue;
+                    }
+                    self.yt_pending_url = None;
                     self.yt_busy = false;
                     let tid = hash_str(&format!("yt:{}", item.webpage_url));
                     let meta = TrackMeta {
@@ -353,6 +367,13 @@ impl App {
                         autoplay: true,
                         request_id: req,
                     });
+                }
+                StreamResult::YtResolveError { item, message } => {
+                    if self.yt_pending_url.as_deref() == Some(item.webpage_url.as_str()) {
+                        self.yt_pending_url = None;
+                        self.yt_busy = false;
+                        self.set_status(message);
+                    }
                 }
                 StreamResult::YtDownloadDone { title, path } => {
                     self.set_status(format!("Скачано: {title} → {}", path.display()));
@@ -460,7 +481,7 @@ impl App {
         }
 
         if library_dirty {
-            self.rebuild_library_view();
+            self.rebuild_current_tab_view();
         }
     }
 
@@ -491,61 +512,14 @@ impl App {
                     self.local_rows.push(LocalRow::Track(t.id));
                 }
             }
-        } else if let Some(ref pl_dir) = self.current_playlist {
-            // Inside a subfolder playlist
-            self.local_rows.push(LocalRow::BackToRoot);
-            for t in &self.all_tracks {
-                if let TrackSource::Local(ref p) = t.source
-                    && p.starts_with(pl_dir)
-                {
-                    self.visible_ids.push(t.id);
-                    self.local_rows.push(LocalRow::Track(t.id));
-                }
-            }
         } else {
-            // Root view: group direct subfolders of roots as playlists, plus root-level tracks
-            let mut playlist_counts: HashMap<PathBuf, usize> = HashMap::new();
-            let mut root_tracks: Vec<TrackId> = Vec::new();
-
-            for t in &self.all_tracks {
-                if let TrackSource::Local(ref p) = t.source {
-                    if let Some(root) = self.roots.iter().find(|r| p.starts_with(r))
-                        && let Ok(rel) = p.strip_prefix(root)
-                    {
-                        let mut comps = rel.components();
-                        if let Some(first) = comps.next() {
-                            if comps.next().is_some() {
-                                // Track is inside a subfolder -> count towards top-level subfolder playlist
-                                let pl_path = root.join(first.as_os_str());
-                                *playlist_counts.entry(pl_path).or_insert(0) += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    root_tracks.push(t.id);
-                }
-            }
-
-            let mut playlists: Vec<(String, PathBuf, usize)> = playlist_counts
-                .into_iter()
-                .map(|(path, count)| {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Playlist")
-                        .to_string();
-                    (name, path, count)
-                })
-                .collect();
-            playlists.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-
-            for (name, path, count) in playlists {
-                self.local_rows.push(LocalRow::Playlist { name, path, count });
-            }
-            for id in root_tracks {
-                self.visible_ids.push(id);
-                self.local_rows.push(LocalRow::Track(id));
-            }
+            let (rows, visible) = build_local_directory_view(
+                &self.all_tracks,
+                &self.roots,
+                self.current_playlist.as_deref(),
+            );
+            self.local_rows = rows;
+            self.visible_ids = visible;
         }
 
         if let Some(prev_id) = prev_selected_track {
@@ -565,6 +539,47 @@ impl App {
         } else {
             self.selected_idx = 0;
         }
+    }
+
+    pub fn rebuild_current_tab_view(&mut self) {
+        match self.active_tab {
+            SourceTab::Local => self.rebuild_library_view(),
+            SourceTab::MostPlayed => self.rebuild_top_tracks_view(),
+            _ => {}
+        }
+    }
+
+    pub fn rebuild_top_tracks_view(&mut self) {
+        let prev_selected_track = match self.local_rows.get(self.selected_idx) {
+            Some(LocalRow::Track(id)) => Some(*id),
+            _ => None,
+        };
+
+        self.all_tracks = self.tracks_by_id.values().cloned().collect();
+        let query = self.search_query.trim().to_lowercase();
+        let (rows, visible) = build_top_tracks_view(
+            &self.all_tracks,
+            &self.config.play_counts,
+            &query,
+        );
+        self.local_rows = rows;
+        self.visible_ids = visible;
+
+        if let Some(prev_id) = prev_selected_track {
+            if let Some(new_idx) = self
+                .local_rows
+                .iter()
+                .position(|r| matches!(r, LocalRow::Track(id) if *id == prev_id))
+            {
+                self.selected_idx = new_idx;
+                return;
+            }
+        }
+        self.selected_idx = if self.local_rows.is_empty() {
+            0
+        } else {
+            self.selected_idx.min(self.local_rows.len() - 1)
+        };
     }
 
     pub fn play_selected(&mut self) {
@@ -592,11 +607,13 @@ impl App {
     }
 
     pub fn exit_playlist(&mut self) {
-        if self.current_playlist.take().is_some() {
-            self.selected_idx = 0;
-            self.list_scroll = 0;
-            self.rebuild_library_view();
-        }
+        let Some(current) = self.current_playlist.take() else {
+            return;
+        };
+        self.current_playlist = parent_library_dir(&current, &self.roots);
+        self.selected_idx = 0;
+        self.list_scroll = 0;
+        self.rebuild_library_view();
     }
 
     pub fn play_track_at_visible_index(&mut self, idx: usize) {
@@ -654,6 +671,7 @@ impl App {
     }
 
     fn open_track(&mut self, track_id: TrackId, autoplay: bool) {
+        self.cancel_youtube_pending();
         self.select_track_in_list(track_id);
         if let Some(cur) = self.snapshot.track_id
             && cur != track_id
@@ -663,10 +681,16 @@ impl App {
                 self.history.remove(0);
             }
         }
-        let Some(meta) = self.tracks_by_id.get(&track_id) else {
+        let Some(meta) = self.tracks_by_id.get(&track_id).cloned() else {
             return;
         };
-        let playable = Playable::from(meta);
+        let playable = Playable::from(&meta);
+        *self.config.play_counts.entry(track_id).or_insert(0) += 1;
+        save_config(&self.config);
+        if self.active_tab == SourceTab::MostPlayed {
+            self.rebuild_top_tracks_view();
+            self.select_track_in_list(track_id);
+        }
         let request_id = self.alloc_req();
         let _ = self.audio.cmd_tx.send(AudioCommand::Open {
             playable,
@@ -803,8 +827,29 @@ impl App {
     pub fn adjust_volume(&mut self, delta: f32) {
         let next = (self.config.volume + delta).clamp(0.0, 1.0);
         self.config.volume = (next * 100.0).round() / 100.0;
-        let _ = self.audio.cmd_tx.send(AudioCommand::SetVolume(self.config.volume));
+        let _ = self
+            .audio
+            .cmd_tx
+            .send(AudioCommand::SetVolume(self.config.volume));
         save_config(&self.config);
+    }
+
+    /// Starts the current list immediately in shuffled order (without repeats).
+    pub fn play_random(&mut self) {
+        if self.visible_ids.is_empty() {
+            self.set_status("Нет треков для случайного воспроизведения");
+            return;
+        }
+        self.config.shuffle = true;
+        save_config(&self.config);
+        let start = {
+            let mut rng = rand::rng();
+            self.visible_ids.choose(&mut rng).copied()
+        };
+        if let Some(track_id) = start {
+            self.rebuild_queue_starting_at(track_id);
+            self.open_track(track_id, true);
+        }
     }
 
     pub fn toggle_shuffle(&mut self) {
@@ -872,7 +917,8 @@ impl App {
     pub fn scroll_lyrics(&mut self, delta: isize) {
         if let LyricsState::Plain { lines, .. } = &self.lyrics {
             let max_s = lines.len().saturating_sub(1);
-            self.lyrics_scroll = (self.lyrics_scroll as isize + delta).clamp(0, max_s as isize) as usize;
+            self.lyrics_scroll =
+                (self.lyrics_scroll as isize + delta).clamp(0, max_s as isize) as usize;
         }
     }
 
@@ -943,19 +989,31 @@ impl App {
     }
 
     pub fn switch_tab(&mut self, tab: SourceTab) {
+        if tab != SourceTab::YouTube {
+            self.cancel_youtube_pending();
+        }
         self.active_tab = tab;
-        if tab == SourceTab::Radio && !self.radio_loaded_once && !self.radio_busy {
-            self.radio_busy = true;
-            let _ = self
-                .stream_req_tx
-                .try_send(StreamRequest::RadioSearch { query: String::new() });
+        self.selected_idx = 0;
+        self.list_scroll = 0;
+        match tab {
+            SourceTab::Local => self.rebuild_library_view(),
+            SourceTab::MostPlayed => self.rebuild_top_tracks_view(),
+            SourceTab::Radio => {
+                if !self.radio_loaded_once && !self.radio_busy {
+                    self.radio_busy = true;
+                    let _ = self.stream_req_tx.try_send(StreamRequest::RadioSearch {
+                        query: String::new(),
+                    });
+                }
+            }
+            SourceTab::YouTube => {}
         }
     }
 
     pub fn submit_search(&mut self) {
         self.search_focused = false;
         match self.active_tab {
-            SourceTab::Local => {
+            SourceTab::Local | SourceTab::MostPlayed => {
                 if !self.visible_ids.is_empty() {
                     self.play_selected();
                 }
@@ -964,7 +1022,9 @@ impl App {
                 let q = self.search_query.trim().to_string();
                 if !q.is_empty() {
                     self.yt_busy = true;
-                    let _ = self.stream_req_tx.try_send(StreamRequest::YtSearch { query: q });
+                    let _ = self
+                        .stream_req_tx
+                        .try_send(StreamRequest::YtSearch { query: q });
                 }
             }
             SourceTab::Radio => {
@@ -979,9 +1039,10 @@ impl App {
 
     pub fn play_current_tab_selection(&mut self) {
         match self.active_tab {
-            SourceTab::Local => self.play_selected(),
+            SourceTab::Local | SourceTab::MostPlayed => self.play_selected(),
             SourceTab::YouTube => {
                 if let Some(item) = self.yt_items.get(self.yt_selected).cloned() {
+                    self.yt_pending_url = Some(item.webpage_url.clone());
                     self.yt_busy = true;
                     self.set_status(format!("Загрузка потока: {}...", item.title));
                     let _ = self
@@ -990,6 +1051,7 @@ impl App {
                 }
             }
             SourceTab::Radio => {
+                self.cancel_youtube_pending();
                 if let Some(st) = self.radio_stations.get(self.radio_selected).cloned() {
                     let tid = hash_str(&format!("radio:{}", st.uuid));
                     let meta = TrackMeta {
@@ -1011,7 +1073,11 @@ impl App {
                         sample_rate: None,
                         channels: Some(2),
                         bit_depth: None,
-                        bitrate_kbps: if st.bitrate > 0 { Some(st.bitrate) } else { None },
+                        bitrate_kbps: if st.bitrate > 0 {
+                            Some(st.bitrate)
+                        } else {
+                            None
+                        },
                         file_size: 0,
                         mtime_secs: 0,
                         first_seen_secs: 0,
@@ -1044,9 +1110,10 @@ impl App {
             .cloned()
             .unwrap_or_else(|| PathBuf::from("."));
         self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
-        let _ = self
-            .stream_req_tx
-            .try_send(StreamRequest::YtDownload { item, dest_dir: dest });
+        let _ = self.stream_req_tx.try_send(StreamRequest::YtDownload {
+            item,
+            dest_dir: dest,
+        });
     }
 
     pub fn install_yt_dlp(&mut self) {
@@ -1114,7 +1181,10 @@ impl App {
                 device_name: self.config.audio_device.clone(),
                 mode: self.config.output_mode,
             });
-            self.set_status(format!("Режим вывода: WASAPI {:?}", self.config.output_mode));
+            self.set_status(format!(
+                "Режим вывода: WASAPI {:?}",
+                self.config.output_mode
+            ));
         }
         #[cfg(not(windows))]
         {
@@ -1124,7 +1194,7 @@ impl App {
 
     pub fn move_active_list(&mut self, delta: isize) {
         match self.active_tab {
-            SourceTab::Local => self.move_selection(delta),
+            SourceTab::Local | SourceTab::MostPlayed => self.move_selection(delta),
             SourceTab::YouTube => {
                 if !self.yt_items.is_empty() {
                     let max_i = self.yt_items.len() - 1;
@@ -1144,7 +1214,7 @@ impl App {
 
     pub fn click_active_list_row(&mut self, row: usize) {
         match self.active_tab {
-            SourceTab::Local => {
+            SourceTab::Local | SourceTab::MostPlayed => {
                 let idx = self.list_scroll + row;
                 self.play_track_at_visible_index(idx);
             }
@@ -1172,8 +1242,190 @@ impl App {
     }
 }
 
+/// Builds a flat track list. Folder hierarchy is used only for metadata and
+/// filtering; every nested track appears directly in the list and playback queue.
+fn build_local_directory_view(
+    tracks: &[TrackMeta],
+    roots: &[PathBuf],
+    current_dir: Option<&Path>,
+) -> (Vec<LocalRow>, Vec<TrackId>) {
+    let base_dirs: Vec<&Path> = match current_dir {
+        Some(dir) => vec![dir],
+        None => roots.iter().map(PathBuf::as_path).collect(),
+    };
+
+    let mut rows = Vec::new();
+    let mut visible_ids = Vec::new();
+    if current_dir.is_some() {
+        rows.push(LocalRow::BackToRoot);
+    }
+
+    for track in tracks {
+        let TrackSource::Local(path) = &track.source else {
+            continue;
+        };
+        if base_dirs.iter().any(|base| path.starts_with(base)) {
+            visible_ids.push(track.id);
+            rows.push(LocalRow::Track(track.id));
+        }
+    }
+
+    (rows, visible_ids)
+}
+
+/// Builds the "most played" tab, sorted by descending play count.
+fn build_top_tracks_view(
+    tracks: &[TrackMeta],
+    play_counts: &HashMap<TrackId, u64>,
+    query: &str,
+) -> (Vec<LocalRow>, Vec<TrackId>) {
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let mut scored: Vec<(u64, TrackMeta)> = tracks
+        .iter()
+        .filter_map(|track| {
+            let count = play_counts.get(&track.id).copied().unwrap_or(0);
+            if count > 0 && terms.iter().all(|term| track.search_haystack.contains(term)) {
+                Some((count, track.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.artist.to_lowercase().cmp(&b.1.artist.to_lowercase()))
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+
+    let visible_ids: Vec<TrackId> = scored.iter().map(|(_, track)| track.id).collect();
+    let rows = visible_ids.iter().map(|id| LocalRow::Track(*id)).collect();
+    (rows, visible_ids)
+}
+
+/// Returns the parent folder inside the library, or `None` for the library root.
+fn parent_library_dir(current: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let root = roots.iter().find(|root| current.starts_with(root))?;
+    if current == root {
+        return None;
+    }
+    let parent = current.parent()?;
+    if parent == root {
+        None
+    } else if parent.starts_with(root) {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn hash_str(s: &str) -> TrackId {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Music")
+        } else {
+            PathBuf::from("/music")
+        }
+    }
+
+    fn track(id: TrackId, path: PathBuf) -> TrackMeta {
+        TrackMeta {
+            id,
+            source: TrackSource::Local(path),
+            file_name: format!("track-{id}"),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            track_number: None,
+            disc_number: None,
+            duration_ms: None,
+            container: "flac".into(),
+            codec: "FLAC".into(),
+            sample_rate: None,
+            channels: None,
+            bit_depth: None,
+            bitrate_kbps: None,
+            file_size: 0,
+            mtime_secs: 0,
+            first_seen_secs: 0,
+            search_haystack: String::new(),
+        }
+    }
+
+    #[test]
+    fn nested_library_is_shown_as_a_flat_track_list() {
+        let root = root();
+        let artist = root.join("ArtistA");
+        let album = artist.join("AlbumTwo");
+        let disc = album.join("Disc1");
+        let tracks = vec![
+            track(1, artist.join("AlbumOne").join("song1.flac")),
+            track(2, album.join("song2.flac")),
+            track(3, disc.join("song3.flac")),
+            track(4, root.join("ArtistB").join("song4.flac")),
+            track(5, root.join("root.flac")),
+        ];
+        let roots = vec![root.clone()];
+
+        let (rows, visible) = build_local_directory_view(&tracks, &roots, None);
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| matches!(row, LocalRow::Track(_))));
+        assert_eq!(visible, vec![1, 2, 3, 4, 5]);
+
+        let (rows, visible) = build_local_directory_view(&tracks, &roots, Some(&artist));
+        assert!(matches!(rows[0], LocalRow::BackToRoot));
+        assert!(matches!(rows[1], LocalRow::Track(1)));
+        assert!(matches!(rows[2], LocalRow::Track(2)));
+        assert!(matches!(rows[3], LocalRow::Track(3)));
+        assert_eq!(visible, vec![1, 2, 3]);
+
+        let (rows, visible) = build_local_directory_view(&tracks, &roots, Some(&album));
+        assert!(matches!(rows[0], LocalRow::BackToRoot));
+        assert!(matches!(rows[1], LocalRow::Track(2)));
+        assert!(matches!(rows[2], LocalRow::Track(3)));
+        assert_eq!(visible, vec![2, 3]);
+
+        let (rows, visible) = build_local_directory_view(&tracks, &roots, Some(&disc));
+        assert!(matches!(rows[0], LocalRow::BackToRoot));
+        assert!(matches!(rows[1], LocalRow::Track(3)));
+        assert_eq!(visible, vec![3]);
+
+        assert_eq!(parent_library_dir(&album, &roots), Some(artist));
+        assert_eq!(parent_library_dir(&root.join("ArtistA"), &roots), None);
+    }
+
+    #[test]
+    fn most_played_tab_sorts_by_play_count_and_filters_search() {
+        let root = root();
+        let tracks = vec![
+            track(1, root.join("one.flac")),
+            track(2, root.join("two.flac")),
+            track(3, root.join("three.flac")),
+        ];
+        let counts = HashMap::from([(1, 2), (2, 7), (3, 0)]);
+
+        let (rows, visible) = build_top_tracks_view(&tracks, &counts, "");
+        assert_eq!(visible, vec![2, 1]);
+        assert!(matches!(rows[0], LocalRow::Track(2)));
+        assert!(matches!(rows[1], LocalRow::Track(1)));
+
+        let mut special = track(4, root.join("special.flac"));
+        special.search_haystack = "special song".into();
+        let tracks = vec![special];
+        let counts = HashMap::from([(4, 5)]);
+        let (_, visible) = build_top_tracks_view(&tracks, &counts, "special");
+        assert_eq!(visible, vec![4]);
+        let (_, visible) = build_top_tracks_view(&tracks, &counts, "missing");
+        assert!(visible.is_empty());
+    }
 }

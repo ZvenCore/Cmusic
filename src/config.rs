@@ -3,6 +3,7 @@ use crate::core::types::{
     VisualizerMode, ZenLayout,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ pub struct AppConfig {
     pub audio_device: Option<String>,
     pub output_mode: OutputMode,
     pub favorite_stations: Vec<RadioStation>,
+    pub play_counts: HashMap<u64, u64>,
 }
 
 impl Default for AppConfig {
@@ -45,6 +47,7 @@ impl Default for AppConfig {
             audio_device: None,
             output_mode: OutputMode::Shared,
             favorite_stations: Vec::new(),
+            play_counts: HashMap::new(),
         }
     }
 }

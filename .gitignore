@@ -1,5 +1,15 @@
 /target/
 /dist/
+/bin/
+build.log
+
 *.tmp
+*.log
 cookies.txt
 .term-player/
+
+.env
+.env.local
+
+.DS_Store
+Thumbs.db

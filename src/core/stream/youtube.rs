@@ -49,6 +49,10 @@ pub enum StreamResult {
         source: TrackSource,
         duration_ms: Option<u64>,
     },
+    YtResolveError {
+        item: YtTrackItem,
+        message: String,
+    },
     YtDownloadDone {
         title: String,
         path: PathBuf,
@@ -110,7 +114,22 @@ pub fn spawn_stream_worker() -> (Sender<StreamRequest>, Receiver<StreamResult>) 
             while let Ok(req) = req_rx.recv() {
                 let res = match req {
                     StreamRequest::YtSearch { query } => yt_search(&query),
-                    StreamRequest::YtResolveAndPlay { item } => yt_resolve(&item),
+                    StreamRequest::YtResolveAndPlay { item } => {
+                        // Resolve in parallel so a slow previous track cannot block the next one.
+                        let result_tx = res_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("yt-resolve".into())
+                            .spawn(move || {
+                                let result = match yt_resolve(&item) {
+                                    StreamResult::Error(message) => {
+                                        StreamResult::YtResolveError { item, message }
+                                    }
+                                    other => other,
+                                };
+                                let _ = result_tx.send(result);
+                            });
+                        continue;
+                    }
                     StreamRequest::YtDownload { item, dest_dir } => yt_download(&item, &dest_dir),
                     StreamRequest::YtInstallHelper => install_yt_dlp_helper(),
                     StreamRequest::RadioSearch { query } => match search_radio_stations(&query) {
@@ -506,6 +525,10 @@ fn yt_resolve(item: &YtTrackItem) -> StreamResult {
         "--ignore-config",
         "--no-playlist",
         "--no-warnings",
+        "--socket-timeout",
+        "10",
+        "--retries",
+        "1",
         "-f",
         "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
         "-j",

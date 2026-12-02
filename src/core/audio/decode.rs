@@ -472,7 +472,7 @@ impl TrackDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::library::{inspect_file, is_supported_audio};
+    use crate::core::library::{inspect_file_with_roots, is_supported_audio};
     use std::collections::HashMap;
 
     #[test]
@@ -484,7 +484,7 @@ mod tests {
         assert!(root.is_dir(), "Missing test library at {}", root.display());
         let cache = HashMap::new();
         let mut tested = 0usize;
-        let mut stack = vec![root];
+        let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -494,7 +494,8 @@ mod tests {
                 if path.is_dir() {
                     stack.push(path);
                 } else if is_supported_audio(&path) {
-                    let meta = inspect_file(&path, &cache).expect("inspect_file should succeed");
+                    let meta = inspect_file_with_roots(&path, &cache, &[root.clone()])
+                        .expect("inspect_file_with_roots should succeed");
                     let playable = Playable::from(&meta);
                     // Test with 48 kHz output (exercises resampler on 44.1 / 96 kHz tracks too)
                     let mut dec = TrackDecoder::open(&playable, 48_000, 2, None)
